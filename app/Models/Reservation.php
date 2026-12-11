@@ -102,13 +102,20 @@ class Reservation extends Model
     public function getTotalChargesAttribute(): float
     {
         $roomCharges = (float) $this->reservationRooms()->sum('total_amount');
-        $folioCharges = (float) $this->folioItems()->sum('total_amount');
+        // The room charge is also recorded as a 'room_charge' folio item
+        // (and invoice item) at booking time; excluding it here avoids
+        // counting the room twice.
+        $folioCharges = (float) $this->folioItems()
+            ->where('item_type', '!=', 'room_charge')
+            ->sum('total_amount');
         return round($roomCharges + $folioCharges, 2);
     }
 
     public function getTotalPaidAttribute(): float
     {
-        return round((float) $this->payments()->where('status', 'completed')->sum('amount'), 2);
+        $collected = (float) $this->payments()->where('status', 'completed')->sum('amount');
+        $refunded = (float) $this->refunds()->where('status', 'processed')->sum('amount');
+        return round(max(0, $collected - $refunded), 2);
     }
 
     public function getBalanceDueAttribute(): float

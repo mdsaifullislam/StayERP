@@ -47,8 +47,17 @@
             @endif
 
             @if($reservation->status === 'checked_in')
-            <form method="POST" action="{{ route('reservations.checkout', $reservation) }}">
+            <form method="POST" action="{{ route('reservations.checkout', $reservation) }}" class="flex flex-wrap items-center gap-2">
                 @csrf
+                @php($outstandingBalance = $reservation->latestInvoice?->balance_due ?? $reservation->balance_due)
+                @if($outstandingBalance > 0)
+                <label class="flex items-center gap-1.5 text-xs font-semibold text-rose-700">
+                    <input type="checkbox" name="force_checkout" value="1" class="rounded border-slate-300">
+                    Override settlement (BDT {{ number_format($outstandingBalance, 2) }} due)
+                </label>
+                <input type="text" name="checkout_override_reason" maxlength="500" placeholder="Override reason (required)"
+                       class="rounded-lg border border-slate-300 px-2 py-1.5 text-xs">
+                @endif
                 <button type="submit" class="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs rounded-xl shadow-xs transition-colors flex items-center gap-1.5">
                     <i data-lucide="door-open" class="w-4 h-4"></i>
                     <span>Complete Check Out</span>
@@ -56,7 +65,7 @@
             </form>
             @endif
 
-            @if(!in_array($reservation->status, ['checked_out', 'cancelled']))
+            @if(!in_array($reservation->status, ['checked_out', 'cancelled', 'checked_in']))
             <div x-data="{ cancelModal: false }">
                 <button @click="cancelModal = true" class="px-3 py-2 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold text-xs rounded-xl transition-colors">
                     Cancel Stay

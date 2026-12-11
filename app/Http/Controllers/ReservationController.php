@@ -20,6 +20,7 @@ use Carbon\CarbonPeriod;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 use Illuminate\View\View;
 
 class ReservationController extends Controller
@@ -218,8 +219,17 @@ class ReservationController extends Controller
                 'total_amount' => $roomTotal,
             ]);
 
-            // If advance payment provided
+            // If advance payment provided (capped at the invoice total;
+            // excess deposits/credit are not modelled)
             $advance = (float) ($validated['advance_payment'] ?? 0);
+            if ($advance > $grandTotal + 0.005) {
+                // Throwing rolls back the whole booking transaction;
+                // returning a response here would commit it partially.
+                throw ValidationException::withMessages([
+                    'advance_payment' => 'Advance payment of BDT ' . number_format($advance, 2)
+                        . ' exceeds the invoice total of BDT ' . number_format($grandTotal, 2) . '.',
+                ]);
+            }
             if ($advance > 0) {
                 Payment::create([
                     'branch_id' => $branch->id,
@@ -287,13 +297,36 @@ class ReservationController extends Controller
         return back()->with('success', "Guest {$reservation->guest->full_name} successfully checked into Room {$resRoom?->room?->room_number}.");
     }
 
-    public function checkOut(Reservation $reservation): RedirectResponse
+    public function checkOut(Request $request, Reservation $reservation): RedirectResponse
     {
         if ($reservation->status !== 'checked_in') {
             return back()->with('error', "Only checked-in reservations can be checked out.");
         }
 
-        return DB::transaction(function () use ($reservation) {
+        // Settlement gate: outstanding balance (invoice balance includes
+        // tax and processed refunds) must be settled, or explicitly
+        // overridden with a reason for audit.
+        $invoice = $reservation->latestInvoice;
+        if ($invoice) {
+            $invoice->recalculateTotals();
+            $outstanding = (float) $invoice->balance_due;
+        } else {
+            $outstanding = (float) $reservation->balance_due;
+        }
+
+        $override = $request->boolean('force_checkout');
+        $overrideReason = trim((string) $request->input('checkout_override_reason', ''));
+
+        if ($outstanding > 0.005 && ! $override) {
+            return back()->with('error', 'Cannot check out with an outstanding balance of BDT '
+                . number_format($outstanding, 2) . '. Collect payment first, or use the settlement override with a reason.');
+        }
+
+        if ($outstanding > 0.005 && $override && $overrideReason === '') {
+            return back()->with('error', 'A reason is required to check out with an outstanding balance.');
+        }
+
+        return DB::transaction(function () use ($reservation, $outstanding, $override, $overrideReason) {
             $reservation->update([
                 'status' => 'checked_out',
                 'checked_out_at' => now(),
@@ -316,7 +349,11 @@ class ReservationController extends Controller
                 ]);
             }
 
-            AuditLog::log('reservation.checkout', $reservation);
+            AuditLog::log('reservation.checkout', $reservation, null, $outstanding > 0.005 ? [
+                'settlement_override' => $override,
+                'outstanding_balance' => $outstanding,
+                'override_reason' => $overrideReason,
+            ] : null);
 
             return back()->with('success', "Guest checked out. Room {$resRoom?->room?->room_number} marked as dirty and assigned for housekeeping.");
         });
@@ -326,6 +363,13 @@ class ReservationController extends Controller
     {
         if (in_array($reservation->status, ['checked_out', 'cancelled'])) {
             return back()->with('error', "Reservation is already {$reservation->status}.");
+        }
+
+        // A checked-in guest cannot simply be cancelled: that skipped
+        // invoice/refund handling and room cleanup. Route through
+        // check-out (settlement gate) instead.
+        if ($reservation->status === 'checked_in') {
+            return back()->with('error', 'Checked-in reservations cannot be cancelled. Complete check-out instead (settle the balance or use the settlement override), and process any refund through Billing.');
         }
 
         $validated = $request->validate([
@@ -345,6 +389,15 @@ class ReservationController extends Controller
 
     public function addFolioItem(Request $request, Reservation $reservation): RedirectResponse
     {
+        if (in_array($reservation->status, ['cancelled', 'checked_out', 'no_show'])) {
+            return back()->with('error', "Folio charges cannot be added to a {$reservation->status} reservation.");
+        }
+
+        $latestInvoice = $reservation->latestInvoice;
+        if ($latestInvoice && in_array($latestInvoice->status, ['paid', 'void'])) {
+            return back()->with('error', "Folio charges cannot be added: invoice {$latestInvoice->invoice_number} is {$latestInvoice->status}. A new invoice is required for additional charges.");
+        }
+
         $validated = $request->validate([
             'item_type' => ['required', 'in:restaurant,service,laundry,minibar,damage,other'],
             'description' => ['required', 'string', 'max:255'],

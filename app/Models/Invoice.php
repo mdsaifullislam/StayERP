@@ -75,7 +75,13 @@ class Invoice extends Model
     {
         $subtotal = round((float) $this->items()->sum('total_amount'), 2);
         $grandTotal = round(max(0, $subtotal + (float) $this->tax_amount - (float) $this->discount_amount), 2);
-        $paid = round((float) $this->payments()->where('status', 'completed')->sum('amount'), 2);
+        $collected = (float) $this->payments()->where('status', 'completed')->sum('amount');
+        // Processed refunds reduce what was actually collected; without
+        // this a refunded invoice still showed as fully paid.
+        $refunded = (float) Refund::whereIn('payment_id', $this->payments()->select('id'))
+            ->where('status', 'processed')
+            ->sum('amount');
+        $paid = round(max(0, $collected - $refunded), 2);
         $balance = round(max(0, $grandTotal - $paid), 2);
 
         $status = 'unpaid';

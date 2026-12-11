@@ -111,9 +111,26 @@ class BillingController extends Controller
             ->first();
 
         return DB::transaction(function () use ($validated, $reservation, $user, $activeShift) {
-            $invoice = isset($validated['invoice_id']) 
-                ? Invoice::find($validated['invoice_id']) 
+            $invoice = isset($validated['invoice_id'])
+                ? Invoice::whereKey($validated['invoice_id'])->lockForUpdate()->first()
                 : $reservation->latestInvoice;
+
+            // Overpayment cap: never collect more than the outstanding
+            // balance (invoice balance includes tax; fall back to the
+            // reservation balance when there is no invoice). Excess
+            // deposits/credit are not modelled, so reject rather than
+            // silently clamp the balance at zero.
+            if ($invoice) {
+                $invoice->recalculateTotals();
+                $outstanding = (float) $invoice->balance_due;
+            } else {
+                $outstanding = (float) $reservation->balance_due;
+            }
+
+            if ((float) $validated['amount'] > $outstanding + 0.005) {
+                return back()->with('error', 'Payment of BDT ' . number_format((float) $validated['amount'], 2)
+                    . ' exceeds outstanding balance of BDT ' . number_format($outstanding, 2) . '.');
+            }
 
             $payment = Payment::create([
                 'branch_id' => $reservation->branch_id,
@@ -179,25 +196,41 @@ class BillingController extends Controller
             'reason' => ['required', 'string', 'max:500'],
         ]);
 
-        $payment = Payment::with('reservation')->findOrFail($validated['payment_id']);
+        return DB::transaction(function () use ($validated) {
+            $payment = Payment::with('reservation')
+                ->whereKey($validated['payment_id'])
+                ->lockForUpdate()
+                ->firstOrFail();
 
-        if ($validated['amount'] > $payment->amount) {
-            return back()->with('error', "Refund amount cannot exceed payment amount of BDT {$payment->amount}.");
-        }
+            // Cumulative cap: pending + approved + processed refunds for
+            // this payment may never exceed the payment itself. Checking
+            // only the single request allowed repeated full refunds.
+            $alreadyRefunded = (float) Refund::where('payment_id', $payment->id)
+                ->whereIn('status', ['pending_approval', 'approved', 'processed'])
+                ->sum('amount');
 
-        $refund = Refund::create([
-            'branch_id' => $payment->branch_id,
-            'payment_id' => $payment->id,
-            'reservation_id' => $payment->reservation_id,
-            'refund_number' => Refund::generateRefundNumber($payment->branch_id),
-            'amount' => $validated['amount'],
-            'reason' => $validated['reason'],
-            'status' => 'pending_approval',
-        ]);
+            if ($alreadyRefunded + (float) $validated['amount'] > (float) $payment->amount + 0.005) {
+                $remaining = max(0, (float) $payment->amount - $alreadyRefunded);
 
-        AuditLog::log('refund.requested', $refund, null, ['amount' => $refund->amount, 'reason' => $refund->reason]);
+                return back()->with('error', 'Refund exceeds refundable balance. Payment BDT '
+                    . number_format((float) $payment->amount, 2) . ', already refunded/pending BDT '
+                    . number_format($alreadyRefunded, 2) . ', remaining BDT ' . number_format($remaining, 2) . '.');
+            }
 
-        return back()->with('success', "Refund request {$refund->refund_number} submitted for manager authorization.");
+            $refund = Refund::create([
+                'branch_id' => $payment->branch_id,
+                'payment_id' => $payment->id,
+                'reservation_id' => $payment->reservation_id,
+                'refund_number' => Refund::generateRefundNumber($payment->branch_id),
+                'amount' => $validated['amount'],
+                'reason' => $validated['reason'],
+                'status' => 'pending_approval',
+            ]);
+
+            AuditLog::log('refund.requested', $refund, null, ['amount' => $refund->amount, 'reason' => $refund->reason]);
+
+            return back()->with('success', "Refund request {$refund->refund_number} submitted for manager authorization.");
+        });
     }
 
     public function approveRefund(Request $request, Refund $refund): RedirectResponse
@@ -210,12 +243,37 @@ class BillingController extends Controller
         $action = $request->input('action', 'approve');
 
         if ($action === 'approve') {
-            DB::transaction(function () use ($refund, $user) {
-                $refund->update([
-                    'status' => 'approved',
-                    'approved_by_user_id' => $user->id,
-                    'approved_at' => now(),
-                ]);
+            $result = DB::transaction(function () use ($refund, $user) {
+                // Atomic claim: only a still-pending refund can be decided,
+                // exactly once. Re-approving a processed refund previously
+                // created repeated cashier transactions.
+                $claimed = Refund::whereKey($refund->id)
+                    ->where('status', 'pending_approval')
+                    ->update([
+                        'status' => 'approved',
+                        'approved_by_user_id' => $user->id,
+                        'approved_at' => now(),
+                    ]);
+
+                if ($claimed === 0) {
+                    return 'already_decided';
+                }
+
+                $refund->refresh();
+
+                // Defence in depth: re-check the cumulative cap at
+                // approval time, excluding this refund itself.
+                $othersRefunded = (float) Refund::where('payment_id', $refund->payment_id)
+                    ->whereKeyNot($refund->id)
+                    ->whereIn('status', ['approved', 'processed'])
+                    ->sum('amount');
+
+                if ($othersRefunded + (float) $refund->amount > (float) $refund->payment->amount + 0.005) {
+                    $refund->update(['status' => 'rejected']);
+                    AuditLog::log('refund.rejected_over_cap', $refund);
+
+                    return 'over_cap';
+                }
 
                 // Record cashier transaction if cash refund
                 $activeShift = CashierShift::where('user_id', $user->id)
@@ -244,12 +302,25 @@ class BillingController extends Controller
                 }
 
                 AuditLog::log('refund.approved', $refund);
+
+                return 'processed';
             });
 
-            return back()->with('success', "Refund {$refund->refund_number} authorized and processed.");
+            return match ($result) {
+                'already_decided' => back()->with('error', "Refund {$refund->refund_number} has already been decided and cannot be approved again."),
+                'over_cap' => back()->with('error', "Refund {$refund->refund_number} rejected: cumulative refunds would exceed the original payment."),
+                default => back()->with('success', "Refund {$refund->refund_number} authorized and processed."),
+            };
         } else {
-            $refund->update(['status' => 'rejected']);
-            AuditLog::log('refund.rejected', $refund);
+            $claimed = Refund::whereKey($refund->id)
+                ->where('status', 'pending_approval')
+                ->update(['status' => 'rejected']);
+
+            if ($claimed === 0) {
+                return back()->with('error', "Refund {$refund->refund_number} has already been decided and cannot be rejected.");
+            }
+
+            AuditLog::log('refund.rejected', $refund->refresh());
             return back()->with('success', "Refund {$refund->refund_number} rejected.");
         }
     }

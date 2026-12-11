@@ -132,8 +132,12 @@ class ReservationAndBookingTest extends TestCase
         $this->assertEquals('checked_in', $reservation->fresh()->status);
         $this->assertNotNull($reservation->fresh()->checked_in_at);
 
-        // 2. Check out
-        $responseOut = $this->actingAs($reception)->post("/reservations/{$reservation->id}/check-out");
+        // 2. Check out (seeded reservation has an outstanding balance, so
+        // the settlement gate requires an explicit override + reason)
+        $responseOut = $this->actingAs($reception)->post("/reservations/{$reservation->id}/check-out", [
+            'force_checkout' => 1,
+            'checkout_override_reason' => 'Test settlement override',
+        ]);
         $responseOut->assertSessionHas('success');
         $this->assertEquals('checked_out', $reservation->fresh()->status);
         $this->assertNotNull($reservation->fresh()->checked_out_at);
