@@ -98,20 +98,40 @@ Open your browser and navigate to: **[http://127.0.0.1:8000](http://127.0.0.1:80
 
 ## 3. Demo Accounts & Role Credentials
 
-All demonstration accounts are seeded with the password: **`password`**.
+> **Demo mode only.** Demonstration accounts/data are seeded only when
+> `DEMO_MODE=true` (or in `local`/`testing` environments), and the login
+> page shows one-click demo logins only in demo mode. **Never enable
+> `DEMO_MODE` on a production deployment with real guest data.**
+>
+> Set `DEMO_PASSWORD` in `.env` to choose the seeded demo password. In
+> local/testing it defaults to `password`; if demo mode is enabled in
+> production without `DEMO_PASSWORD`, the seeder generates a random
+> password and prints it once.
 
-The login page provides **1-Click Quick Login** buttons for instant testing of all roles:
+For a local demo:
 
-| Role | Email | Password | Scope / Permissions |
-| :--- | :--- | :--- | :--- |
-| **Super Admin** | `admin@stayinghotel.com` | `password` | Global Organization Access, Branch Switching, Full Configuration |
-| **Branch Manager** | `manager.dhaka@stayinghotel.com` | `password` | Dhaka Branch Oversight, Room Rates, Approvals, Staff |
-| **Finance Manager** | `finance@stayinghotel.com` | `password` | Invoices, Cash Reconciliation, Expense Approvals, Refunds |
-| **Cash Counter / Cashier**| `cashier.dhaka@stayinghotel.com`| `password` | Shift Float Opening, Payments, POS Invoicing, Shift Closing |
-| **Receptionist** | `reception.dhaka@stayinghotel.com`| `password` | Front Desk, Walk-Ins, Check-In, Check-Out, Room Folios |
-| **Housekeeping Staff** | `housekeeping.dhaka@stayinghotel.com` | `password` | Cleaning Turnovers, Inspection Marks, Room Clean Status |
-| **Maintenance Staff** | `maintenance.dhaka@stayinghotel.com` | `password` | Work Orders, Room Blocking, HVAC/Plumbing Repairs |
-| **Internal Auditor** | `auditor@stayinghotel.com` | `password` | Read-only Audit Trail, Ledger Inspection, Compliance Reports |
+```bash
+# .env
+DEMO_MODE=true
+DEMO_PASSWORD=choose-a-local-demo-password
+```
+
+```bash
+php artisan migrate:fresh --seed
+```
+
+Seeded demonstration accounts (password = your `DEMO_PASSWORD`):
+
+| Role | Email | Scope / Permissions |
+| :--- | :--- | :--- |
+| **Super Admin** | `admin@stayinghotel.com` | Global Organization Access, Branch Switching, Full Configuration |
+| **Branch Manager** | `manager.dhaka@stayinghotel.com` | Dhaka Branch Oversight, Room Rates, Approvals, Staff |
+| **Finance Manager** | `finance@stayinghotel.com` | Invoices, Cash Reconciliation, Expense Approvals, Refunds |
+| **Cash Counter / Cashier**| `cashier.dhaka@stayinghotel.com`| Shift Float Opening, Payments, POS Invoicing, Shift Closing |
+| **Receptionist** | `reception.dhaka@stayinghotel.com`| Front Desk, Walk-Ins, Check-In, Check-Out, Room Folios |
+| **Housekeeping Staff** | `housekeeping.dhaka@stayinghotel.com` | Cleaning Turnovers, Inspection Marks, Room Clean Status |
+| **Maintenance Staff** | `maintenance.dhaka@stayinghotel.com` | Work Orders, Room Blocking, HVAC/Plumbing Repairs |
+| **Internal Auditor** | `auditor@stayinghotel.com` | Read-only Audit Trail, Ledger Inspection, Compliance Reports |
 
 ---
 

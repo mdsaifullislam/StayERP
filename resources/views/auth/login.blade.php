@@ -19,7 +19,7 @@
 <body class="h-full flex flex-col justify-center py-12 sm:px-6 lg:px-8 bg-slate-900 text-slate-800" x-data="{
     fillDemo(email) {
         document.getElementById('email').value = email;
-        document.getElementById('password').value = 'password';
+        document.getElementById('password').value = @js(config('app.demo_mode') ? (config('app.demo_password') ?: 'password') : '');
     }
 }">
     <div class="sm:mx-auto sm:w-full sm:max-w-md text-center">
@@ -55,7 +55,7 @@
                     <label for="email" class="block text-xs font-bold uppercase tracking-wider text-slate-700">Work Email Address</label>
                     <div class="mt-1.5 relative rounded-lg shadow-2xs">
                         <input id="email" name="email" type="email" autocomplete="email" required 
-                               value="{{ old('email', 'admin@stayinghotel.com') }}"
+                               value="{{ old('email', config('app.demo_mode') ? 'admin@stayinghotel.com' : '') }}"
                                placeholder="e.g. admin@stayinghotel.com"
                                class="block w-full rounded-lg border border-slate-300 py-2.5 px-3 text-sm placeholder:text-slate-400 focus:border-emerald-600 focus:ring-1 focus:ring-emerald-600 outline-hidden">
                     </div>
@@ -65,7 +65,7 @@
                     <label for="password" class="block text-xs font-bold uppercase tracking-wider text-slate-700">Password</label>
                     <div class="mt-1.5 relative rounded-lg shadow-2xs">
                         <input id="password" name="password" type="password" autocomplete="current-password" required 
-                               value="password"
+                               @if(config('app.demo_mode')) value="{{ config('app.demo_password') ?: 'password' }}" @endif
                                placeholder="••••••••"
                                class="block w-full rounded-lg border border-slate-300 py-2.5 px-3 text-sm placeholder:text-slate-400 focus:border-emerald-600 focus:ring-1 focus:ring-emerald-600 outline-hidden">
                     </div>
@@ -76,7 +76,9 @@
                         <input id="remember" name="remember" type="checkbox" checked class="h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500">
                         <label for="remember" class="ml-2 block text-xs font-medium text-slate-600">Keep me authenticated</label>
                     </div>
-                    <span class="text-xs text-slate-400">Default password: <code class="font-mono bg-slate-100 px-1 py-0.5 rounded text-slate-700">password</code></span>
+                    @if(config('app.demo_mode'))
+                    <span class="text-xs text-slate-400">Demo mode: use the one-click logins below.</span>
+                    @endif
                 </div>
 
                 <div>
@@ -86,7 +88,8 @@
                 </div>
             </form>
 
-            <!-- Quick Demo One-Click Fillers -->
+            @if(config('app.demo_mode'))
+            <!-- Quick Demo One-Click Fillers (demo mode only) -->
             <div class="mt-8 pt-6 border-t border-slate-200">
                 <p class="text-xs font-bold uppercase tracking-wider text-slate-500 text-center mb-3">One-Click Demonstration Logins</p>
                 <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center text-xs">
@@ -116,6 +119,7 @@
                     </button>
                 </div>
             </div>
+            @endif
         </div>
 
         <p class="text-center text-xs text-slate-400 mt-6">
