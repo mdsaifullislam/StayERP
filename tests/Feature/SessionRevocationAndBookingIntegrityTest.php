@@ -7,6 +7,8 @@ use App\Models\Guest;
 use App\Models\Reservation;
 use App\Models\ReservationRoom;
 use App\Models\Room;
+use App\Models\HousekeepingTask;
+use App\Models\MaintenanceRequest;
 use App\Models\RoomNight;
 use App\Models\User;
 use Carbon\Carbon;
@@ -217,5 +219,80 @@ class SessionRevocationAndBookingIntegrityTest extends TestCase
             ->assertSessionHas('error');
 
         $this->assertDatabaseMissing('maintenance_requests', ['title' => 'AC repair']);
+    }
+
+    // ---- Fix wave 3 (second-pass review) ----
+
+    public function test_manual_out_of_order_survives_covering_maintenance_resolution(): void
+    {
+        $room = $this->availableDhakaRoom();
+        $room->update(['operational_status' => 'out_of_order']);
+        $block = MaintenanceRequest::create([
+            'branch_id' => $room->branch_id, 'room_id' => $room->id,
+            'title' => 'AC repair', 'description' => 'Fault', 'priority' => 'high',
+            'status' => 'open', 'blocks_room' => true,
+        ]);
+
+        // Refresh while the covering block exists must not rewrite
+        // out_of_order to maintenance...
+        $room->refreshOperationalStatus();
+        $this->assertSame('out_of_order', $room->fresh()->operational_status);
+
+        // ...and resolving the block must not derive available.
+        $block->update(['status' => 'resolved']);
+        $room->fresh()->refreshOperationalStatus();
+        $this->assertSame('out_of_order', $room->fresh()->operational_status);
+    }
+
+    public function test_double_checkout_and_cancel_after_checkout_are_rejected(): void
+    {
+        $manager = User::where('email', 'manager.dhaka@stayinghotel.com')->first();
+        $room = $this->availableDhakaRoom();
+        $reservation = $this->makeReservation($room, 'checked_in',
+            Carbon::today()->toDateString(), Carbon::today()->addDays(2)->toDateString());
+
+        $this->actingAs($manager)->withSession(['active_branch_id' => $room->branch_id])
+            ->post("/reservations/{$reservation->id}/check-out")->assertSessionHas('success');
+        $tasks = HousekeepingTask::where('room_id', $room->id)->count();
+
+        // Second check-out (stale status) errors, no duplicate task.
+        $this->actingAs($manager)->withSession(['active_branch_id' => $room->branch_id])
+            ->post("/reservations/{$reservation->id}/check-out")->assertSessionHas('error');
+        $this->assertSame($tasks, HousekeepingTask::where('room_id', $room->id)->count());
+
+        // Cancel after check-out loses instead of overwriting.
+        $this->actingAs($manager)->withSession(['active_branch_id' => $room->branch_id])
+            ->post("/reservations/{$reservation->id}/cancel", ['cancellation_reason' => 'late'])
+            ->assertSessionHas('error');
+        $this->assertSame('checked_out', $reservation->fresh()->status);
+    }
+
+    public function test_checked_in_guest_departing_today_conflicts_with_out_of_service(): void
+    {
+        $room = $this->availableDhakaRoom();
+        $this->makeReservation($room, 'checked_in',
+            Carbon::today()->subDay()->toDateString(), Carbon::today()->toDateString());
+        $this->assertNotNull($room->conflictingStayFromToday());
+    }
+
+    public function test_reassigning_reservation_room_moves_room_nights(): void
+    {
+        $room = $this->availableDhakaRoom();
+        $checkIn = Carbon::today()->addDays(20)->toDateString();
+        $checkOut = Carbon::today()->addDays(22)->toDateString();
+        $first = $this->makeReservation($room, 'confirmed', $checkIn, $checkOut);
+        // Second reservation with no room yet, then move the assignment.
+        $guest = Guest::create(['organization_id' => $room->branch->organization_id,
+            'first_name' => 'Move', 'phone' => '+880 1700 ' . random_int(100000, 999999)]);
+        $second = Reservation::create([
+            'branch_id' => $room->branch_id, 'guest_id' => $guest->id,
+            'reservation_number' => Reservation::generateReservationNumber($room->branch_id),
+            'check_in_date' => $checkIn, 'check_out_date' => $checkOut,
+            'status' => 'confirmed', 'source' => 'direct', 'adults' => 1,
+        ]);
+        $first->reservationRooms()->first()->update(['reservation_id' => $second->id]);
+
+        $this->assertSame(0, RoomNight::where('reservation_id', $first->id)->count());
+        $this->assertSame(2, RoomNight::where('reservation_id', $second->id)->count());
     }
 }

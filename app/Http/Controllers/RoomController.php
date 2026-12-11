@@ -64,10 +64,17 @@ class RoomController extends Controller
                     "Room {$locked->room_number} has reservation {$conflict->reservation_number} until {$conflict->check_out_date->toDateString()}; move/cancel it before taking the room out of service.");
             }
 
-            // Cannot mark available over an open blocking maintenance request.
+            // Cannot mark available over a blocking maintenance request
+            // COVERING TODAY. Future/past-dated blocks don't stop the
+            // room being available today (their range is enforced by
+            // isAvailableForDates), matching refreshOperationalStatus().
+            $today = now()->toDateString();
             if ($validated['operational_status'] === 'available'
                 && $locked->maintenanceRequests()->where('blocks_room', true)
-                    ->whereIn('status', ['open', 'assigned', 'in_progress'])->exists()) {
+                    ->whereIn('status', ['open', 'assigned', 'in_progress'])
+                    ->where(fn ($q) => $q->whereNull('blocked_from_date')->orWhere('blocked_from_date', '<=', $today))
+                    ->where(fn ($q) => $q->whereNull('blocked_until_date')->orWhere('blocked_until_date', '>=', $today))
+                    ->exists()) {
                 return back()->with('error',
                     "Room {$locked->room_number} has an open blocking maintenance request; resolve it first.");
             }

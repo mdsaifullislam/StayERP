@@ -111,11 +111,29 @@ class Room extends Model
      */
     public function conflictingStayFromToday(): ?Reservation
     {
+        return $this->conflictingStaysFromToday()->first();
+    }
+
+    /**
+     * ALL blocking stays colliding with taking this room out of service
+     * from today onward. Callers checking a dated block must test every
+     * stay, not just the earliest: a block can miss the earliest stay
+     * and still overlap a later one. A checked_in guest conflicts
+     * regardless of check_out_date — departing today (or overdue) still
+     * means physically in the room until check-out is recorded.
+     *
+     * @return \Illuminate\Database\Eloquent\Collection<int, Reservation>
+     */
+    public function conflictingStaysFromToday(): \Illuminate\Database\Eloquent\Collection
+    {
+        $today = now()->toDateString();
+
         return Reservation::whereIn('status', Reservation::BLOCKING_STATUSES)
-            ->where('check_out_date', '>', now()->toDateString())
+            ->where(fn ($q) => $q->where('status', 'checked_in')
+                ->orWhere('check_out_date', '>', $today))
             ->whereHas('reservationRooms', fn ($q) => $q->where('room_id', $this->id))
             ->orderBy('check_in_date')
-            ->first();
+            ->get();
     }
 
     /**
@@ -126,6 +144,19 @@ class Room extends Model
      */
     public function refreshOperationalStatus(): void
     {
+        // Re-read: a stale instance must not derive over a manual
+        // out_of_order committed since this model was loaded. (Callers
+        // that need full serialisation lock the room row first.)
+        if ($this->exists) {
+            $this->refresh();
+        }
+        // Manual out_of_order is never auto-cleared — check it FIRST.
+        // Checking blocking maintenance first rewrote out_of_order to
+        // 'maintenance', and resolving that request then derived
+        // 'available', permanently losing the manual state.
+        if ($this->operational_status === 'out_of_order') {
+            return;
+        }
         $today = now()->toDateString();
         $hasBlockingMaintenance = $this->maintenanceRequests()
             ->where('blocks_room', true)
@@ -136,9 +167,6 @@ class Room extends Model
 
         if ($hasBlockingMaintenance) {
             $this->update(['operational_status' => 'maintenance']);
-            return;
-        }
-        if ($this->operational_status === 'out_of_order') {
             return;
         }
         $hasOpenHousekeeping = $this->housekeepingTasks()

@@ -58,15 +58,21 @@ class HousekeepingController extends Controller
             'notes' => ['nullable', 'string', 'max:500'],
         ]);
 
-        $task = HousekeepingTask::create(array_merge($validated, [
-            'branch_id' => $activeBranchId,
-            'status' => 'dirty',
-            'scheduled_for' => now()->toDateString(),
-        ]));
+        $task = DB::transaction(function () use ($validated, $activeBranchId) {
+            $room = Room::where('id', $validated['room_id'])->lockForUpdate()->firstOrFail();
+            $task = HousekeepingTask::create(array_merge($validated, [
+                'branch_id' => $activeBranchId,
+                'status' => 'dirty',
+                'scheduled_for' => now()->toDateString(),
+            ]));
 
-        // Derive: a dirty task makes the room 'cleaning' unless a
-        // maintenance block / manual out_of_order takes precedence.
-        $task->room->refreshOperationalStatus();
+            // Derive under the room lock: a dirty task makes the room
+            // 'cleaning' unless a maintenance block / manual
+            // out_of_order takes precedence.
+            $room->refreshOperationalStatus();
+
+            return $task;
+        });
 
         AuditLog::log('housekeeping.task_created', $task);
 

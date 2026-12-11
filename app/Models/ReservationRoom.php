@@ -29,7 +29,17 @@ class ReservationRoom extends Model
     {
         static::created(fn (ReservationRoom $assignment) => $assignment->reservation?->syncRoomNights());
         static::updated(function (ReservationRoom $assignment) {
-            if ($assignment->wasChanged('room_id')) {
+            if ($assignment->wasChanged('reservation_id')) {
+                // Moved between reservations: the old reservation's nights
+                // must stop blocking this room and the new one's must
+                // start. Sync old first so its rows are released before
+                // the new reservation claims the same nights.
+                $oldReservationId = $assignment->getOriginal('reservation_id');
+                if ($oldReservationId) {
+                    Reservation::find($oldReservationId)?->syncRoomNights();
+                }
+                $assignment->reservation?->syncRoomNights();
+            } elseif ($assignment->wasChanged('room_id')) {
                 $assignment->reservation?->syncRoomNights();
             }
         });

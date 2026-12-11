@@ -53,8 +53,12 @@ class Reservation extends Model
 
     protected static function booted(): void
     {
-        // Keep room_nights in step for EVERY writer (controllers, seeder,
-        // tinker), not only ReservationController::store.
+        // Keep room_nights in step for model writers (controllers,
+        // seeder, tinker), not only ReservationController::store.
+        // LIMIT: query-builder mass updates/deletes
+        // (Reservation::where(...)->update([...])) fire no observer and
+        // would leave stale nights — do not use them for status/date
+        // changes; load models and save, or call syncRoomNights().
         static::updated(function (Reservation $reservation) {
             if ($reservation->wasChanged(['status', 'check_in_date', 'check_out_date'])) {
                 $reservation->syncRoomNights();
@@ -89,6 +93,12 @@ class Reservation extends Model
 
             $checkIn = Carbon::parse($this->check_in_date)->startOfDay();
             $checkOut = Carbon::parse($this->check_out_date)->startOfDay();
+            // Bound the night set: an unbounded range materialises one
+            // row per night (memory / packet size / lock duration DoS).
+            if ($checkIn->diffInDays($checkOut) > 365) {
+                throw new \InvalidArgumentException(
+                    'Reservation stay exceeds the maximum of 365 nights.');
+            }
             $now = now();
             $rows = [];
             foreach ($this->reservationRooms()->whereNotNull('room_id')->get() as $assignment) {
@@ -104,8 +114,8 @@ class Reservation extends Model
                     ];
                 }
             }
-            if ($rows) {
-                DB::table('room_nights')->insert($rows);
+            foreach (array_chunk($rows, 500) as $chunk) {
+                DB::table('room_nights')->insert($chunk);
             }
         });
     }

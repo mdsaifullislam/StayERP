@@ -64,6 +64,15 @@ class MaintenanceController extends Controller
 
         $blocksRoom = $request->boolean('blocks_room');
 
+        // A block entirely in the past can never cover today; accepting
+        // it left an open blocking request that (previously) also
+        // prevented marking the room available.
+        if (!empty($validated['blocked_until_date'])
+            && $validated['blocked_until_date'] < now()->toDateString()) {
+            return back()->withInput()->with('error',
+                'The maintenance block ends in the past; choose a current or future blocked-until date (the last blocked night).');
+        }
+
         // Lock the room and refuse a block that collides with a current /
         // upcoming stay (issue #7) instead of silently overwriting it.
         $result = DB::transaction(function () use ($validated, $blocksRoom, $activeBranchId, $request) {
@@ -71,15 +80,22 @@ class MaintenanceController extends Controller
                 ? Room::where('id', $validated['room_id'])->lockForUpdate()->first()
                 : null;
 
-            if ($blocksRoom && $room && ($conflict = $room->conflictingStayFromToday())) {
-                // Dated block entirely after the stay ends is fine.
+            if ($blocksRoom && $room) {
+                // Test EVERY current/upcoming stay, not just the
+                // earliest: a dated block can miss the earliest stay
+                // and overlap a later one. A checked_in guest (incl.
+                // departing today / overdue) always conflicts — they
+                // are physically in the room until check-out.
                 $blockFrom = $validated['blocked_from_date'] ?? null;
                 $blockUntil = $validated['blocked_until_date'] ?? null;
-                $overlapsStay = (!$blockFrom || $blockFrom < $conflict->check_out_date->toDateString())
-                    && (!$blockUntil || $blockUntil >= $conflict->check_in_date->toDateString());
-                if ($overlapsStay) {
-                    return back()->withInput()->with('error',
-                        "Room {$room->room_number} has reservation {$conflict->reservation_number} until {$conflict->check_out_date->toDateString()}; move/cancel it or date the block after checkout.");
+                foreach ($room->conflictingStaysFromToday() as $conflict) {
+                    $overlapsStay = $conflict->status === 'checked_in'
+                        || ((!$blockFrom || $blockFrom < $conflict->check_out_date->toDateString())
+                            && (!$blockUntil || $blockUntil >= $conflict->check_in_date->toDateString()));
+                    if ($overlapsStay) {
+                        return back()->withInput()->with('error',
+                            "Room {$room->room_number} has reservation {$conflict->reservation_number} until {$conflict->check_out_date->toDateString()}; move/cancel it or date the block after checkout.");
+                    }
                 }
             }
 
@@ -97,7 +113,9 @@ class MaintenanceController extends Controller
                 $today = now()->toDateString();
                 $coversToday = (!$mReq->blocked_from_date || $mReq->blocked_from_date->toDateString() <= $today)
                     && (!$mReq->blocked_until_date || $mReq->blocked_until_date->toDateString() >= $today);
-                if ($coversToday) {
+                // Never overwrite a manual out_of_order (it is not
+                // auto-cleared, so losing it here would lose it for good).
+                if ($coversToday && $room->operational_status !== 'out_of_order') {
                     $room->update([
                         'operational_status' => 'maintenance',
                         'maintenance_reason' => $mReq->title,
@@ -141,11 +159,20 @@ class MaintenanceController extends Controller
 
             $reopeningBlock = $maintenance->blocks_room && $room
                 && !in_array($validated['status'], ['resolved', 'closed']);
-            $conflict = $reopeningBlock ? $room->conflictingStayFromToday() : null;
-            $blockOverlapsStay = $conflict
-                && (!$maintenance->blocked_from_date || $maintenance->blocked_from_date->toDateString() < $conflict->check_out_date->toDateString())
-                && (!$maintenance->blocked_until_date || $maintenance->blocked_until_date->toDateString() >= $conflict->check_in_date->toDateString());
-            if ($blockOverlapsStay) {
+            // Every current/upcoming stay (see store()); checked_in
+            // always conflicts.
+            $conflict = null;
+            if ($reopeningBlock) {
+                foreach ($room->conflictingStaysFromToday() as $stay) {
+                    if ($stay->status === 'checked_in'
+                        || ((!$maintenance->blocked_from_date || $maintenance->blocked_from_date->toDateString() < $stay->check_out_date->toDateString())
+                            && (!$maintenance->blocked_until_date || $maintenance->blocked_until_date->toDateString() >= $stay->check_in_date->toDateString()))) {
+                        $conflict = $stay;
+                        break;
+                    }
+                }
+            }
+            if ($conflict) {
                 return back()->with('error',
                     "Room {$room->room_number} has reservation {$conflict->reservation_number} until {$conflict->check_out_date->toDateString()}; cannot block it for maintenance.");
             }

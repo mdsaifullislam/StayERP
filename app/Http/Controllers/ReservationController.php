@@ -86,7 +86,15 @@ class ReservationController extends Controller
             'id_number' => ['nullable', 'string', 'max:100'],
             'room_id' => ['required', 'exists:rooms,id'],
             'check_in_date' => ['required', 'date'],
-            'check_out_date' => ['required', 'date', 'after:check_in_date'],
+            'check_out_date' => ['required', 'date', 'after:check_in_date',
+                // Cap stay length: one row per night is materialised
+                // (room_nights + rate snapshots) under the room lock.
+                function ($attribute, $value, $fail) use ($request) {
+                    $checkIn = $request->input('check_in_date');
+                    if ($checkIn && Carbon::parse($checkIn)->diffInDays(Carbon::parse($value)) > 365) {
+                        $fail('A reservation may not exceed 365 nights.');
+                    }
+                }],
             'adults' => ['required', 'integer', 'min:1'],
             'children' => ['nullable', 'integer', 'min:0'],
             'source' => ['required', 'in:walk_in,direct,online,phone'],
@@ -328,63 +336,79 @@ class ReservationController extends Controller
 
     public function checkOut(Reservation $reservation): RedirectResponse
     {
-        if ($reservation->status !== 'checked_in') {
-            return back()->with('error', "Only checked-in reservations can be checked out.");
-        }
-
+        // Conditional claim under lock, mirroring checkIn(): re-read and
+        // re-validate status inside the transaction so a concurrent
+        // double check-out cannot duplicate housekeeping tasks and a
+        // cancel-vs-checkout loser cannot overwrite the winner.
         return DB::transaction(function () use ($reservation) {
-            $reservation->update([
+            $locked = Reservation::where('id', $reservation->id)->lockForUpdate()->firstOrFail();
+
+            if ($locked->status !== 'checked_in') {
+                return back()->with('error',
+                    "Only checked-in reservations can be checked out (current status: {$locked->status}).");
+            }
+
+            $resRoom = $locked->reservationRooms()->first();
+            $room = $resRoom?->room_id
+                ? Room::where('id', $resRoom->room_id)->lockForUpdate()->first()
+                : null;
+
+            $locked->update([
                 'status' => 'checked_out',
                 'checked_out_at' => now(),
             ]);
 
-            // Mark room as cleaning and spawn Housekeeping Task
-            $resRoom = $reservation->reservationRooms()->first();
-            if ($resRoom && $resRoom->room) {
-                $room = $resRoom->room;
-                $room->update(['operational_status' => 'cleaning']);
-
+            if ($room) {
                 HousekeepingTask::create([
-                    'branch_id' => $reservation->branch_id,
+                    'branch_id' => $locked->branch_id,
                     'room_id' => $room->id,
                     'priority' => 'high',
                     'status' => 'dirty',
                     'cleaning_type' => 'checkout',
                     'scheduled_for' => now()->toDateString(),
-                    'notes' => "Automatic departure turnover task for Room {$room->room_number} (Guest: {$reservation->guest->full_name}).",
+                    'notes' => "Automatic departure turnover task for Room {$room->room_number} (Guest: {$locked->guest->full_name}).",
                 ]);
+
+                // Derive, don't blindly force 'cleaning': a manual
+                // out_of_order or covering blocking maintenance set
+                // since check-in must survive check-out.
+                $room->refreshOperationalStatus();
             }
 
-            AuditLog::log('reservation.checkout', $reservation);
+            AuditLog::log('reservation.checkout', $locked);
 
-            return back()->with('success', "Guest checked out. Room {$resRoom?->room?->room_number} marked as dirty and assigned for housekeeping.");
+            return back()->with('success', "Guest checked out. Room {$room?->room_number} assigned for housekeeping.");
         });
     }
 
     public function cancel(Request $request, Reservation $reservation): RedirectResponse
     {
-        if (in_array($reservation->status, ['checked_out', 'cancelled'])) {
-            return back()->with('error', "Reservation is already {$reservation->status}.");
-        }
-
         $validated = $request->validate([
             'cancellation_reason' => ['required', 'string', 'max:500'],
         ]);
 
-        // Observer releases room_nights on the status change, freeing the
-        // nights for rebooking in the same transaction.
-        DB::transaction(function () use ($reservation, $validated) {
+        // Conditional claim under lock: status is re-validated after
+        // acquiring the row lock, so if check-out (or another cancel)
+        // won the race this request errors instead of overwriting it.
+        // Observer releases room_nights on the status change, freeing
+        // the nights for rebooking in the same transaction.
+        return DB::transaction(function () use ($reservation, $validated) {
             $locked = Reservation::where('id', $reservation->id)->lockForUpdate()->firstOrFail();
+
+            if (in_array($locked->status, ['checked_out', 'cancelled'], true)) {
+                return back()->with('error', "Reservation is already {$locked->status}.");
+            }
+
             $locked->update([
                 'status' => 'cancelled',
                 'cancellation_reason' => $validated['cancellation_reason'],
                 'cancelled_at' => now(),
             ]);
+
+            AuditLog::log('reservation.cancelled', $locked, null, ['reason' => $validated['cancellation_reason']]);
+
+            return back()->with('success', "Reservation {$locked->reservation_number} has been cancelled.");
         });
-
-        AuditLog::log('reservation.cancelled', $reservation, null, ['reason' => $validated['cancellation_reason']]);
-
-        return back()->with('success', "Reservation {$reservation->reservation_number} has been cancelled.");
     }
 
     public function addFolioItem(Request $request, Reservation $reservation): RedirectResponse

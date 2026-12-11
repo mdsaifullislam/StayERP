@@ -9,6 +9,13 @@ return new class extends Migration
 {
     public function up(): void
     {
+        // Retry-safe: if a previous run failed in the backfill (e.g.
+        // pre-existing overlapping reservations), the table/columns
+        // already exist and may be partially filled. Guards + clearing
+        // room_nights before backfilling let the operator fix the
+        // duplicates and simply re-run `migrate`, instead of needing
+        // manual drop-table/column cleanup.
+        if (!Schema::hasTable('room_nights')) {
         Schema::create('room_nights', function (Blueprint $table) {
             $table->id();
             $table->foreignId('room_id')->constrained('rooms')->cascadeOnDelete();
@@ -21,12 +28,20 @@ return new class extends Migration
             $table->unique(['room_id', 'stay_date']);
             $table->index(['reservation_id']);
         });
+        }
 
         // Dated maintenance blocks (issue #7): null/null = indefinite (legacy rows).
         Schema::table('maintenance_requests', function (Blueprint $table) {
-            $table->date('blocked_from_date')->nullable()->after('blocks_room');
-            $table->date('blocked_until_date')->nullable()->after('blocked_from_date');
+            if (!Schema::hasColumn('maintenance_requests', 'blocked_from_date')) {
+                $table->date('blocked_from_date')->nullable()->after('blocks_room');
+            }
+            if (!Schema::hasColumn('maintenance_requests', 'blocked_until_date')) {
+                $table->date('blocked_until_date')->nullable()->after('blocked_from_date');
+            }
         });
+
+        // Clear any partial backfill from a failed previous run.
+        DB::table('room_nights')->delete();
 
         $this->backfillRoomNights();
     }
@@ -83,7 +98,11 @@ return new class extends Migration
     public function down(): void
     {
         Schema::table('maintenance_requests', function (Blueprint $table) {
-            $table->dropColumn(['blocked_from_date', 'blocked_until_date']);
+            foreach (['blocked_from_date', 'blocked_until_date'] as $column) {
+                if (Schema::hasColumn('maintenance_requests', $column)) {
+                    $table->dropColumn($column);
+                }
+            }
         });
         Schema::dropIfExists('room_nights');
     }
