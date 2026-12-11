@@ -84,11 +84,17 @@ class Invoice extends Model
         $paid = round(max(0, $collected - $refunded), 2);
         $balance = round(max(0, $grandTotal - $paid), 2);
 
-        $status = 'unpaid';
-        if ($balance <= 0 && $grandTotal > 0) {
+        // Void/draft are operator-set terminal states: recalculation
+        // (invoked on read-ish paths like the checkout gate) must never
+        // resurrect them into a collectable status.
+        if (in_array($this->status, ['void', 'draft'], true)) {
+            $status = $this->status;
+        } elseif ($balance <= 0 && $grandTotal > 0) {
             $status = 'paid';
         } elseif ($paid > 0 && $balance > 0) {
             $status = 'partially_paid';
+        } else {
+            $status = 'unpaid';
         }
 
         $this->update([

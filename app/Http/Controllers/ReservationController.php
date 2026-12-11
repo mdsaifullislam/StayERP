@@ -25,6 +25,18 @@ use Illuminate\View\View;
 
 class ReservationController extends Controller
 {
+    /**
+     * Route middleware authorizes against the session active branch;
+     * transitions must also authorize against the target reservation's
+     * branch or branch-A staff can act on branch-B stays by ID.
+     */
+    private function authorizeTargetBranch(Request $request, Reservation $reservation, string $permission): void
+    {
+        if (! $request->user()->hasPermission($permission, $reservation->branch_id)) {
+            abort(403, 'Unauthorized for this reservation\'s branch.');
+        }
+    }
+
     public function index(Request $request): View
     {
         $activeBranchId = $request->attributes->get('active_branch_id');
@@ -275,62 +287,92 @@ class ReservationController extends Controller
         return view('reservations.show', compact('reservation'));
     }
 
-    public function checkIn(Reservation $reservation): RedirectResponse
+    public function checkIn(Request $request, Reservation $reservation): RedirectResponse
     {
-        if (!in_array($reservation->status, ['confirmed', 'pending'])) {
-            return back()->with('error', "Cannot check in reservation in '{$reservation->status}' status.");
-        }
+        $this->authorizeTargetBranch($request, $reservation, 'reservations.checkin');
 
-        $resRoom = $reservation->reservationRooms()->first();
-        if ($resRoom && $resRoom->room) {
-            // Update room status
-            $resRoom->room->update(['operational_status' => 'available']);
-        }
+        return DB::transaction(function () use ($reservation) {
+            // Conditional transition: only a still-confirmed/pending
+            // reservation can check in, exactly once. The previous
+            // check-then-unconditional-update let cancel-vs-check-in
+            // races produce a cancelled checked-in stay.
+            $claimed = Reservation::whereKey($reservation->id)
+                ->whereIn('status', ['confirmed', 'pending'])
+                ->update([
+                    'status' => 'checked_in',
+                    'checked_in_at' => now(),
+                ]);
 
-        $reservation->update([
-            'status' => 'checked_in',
-            'checked_in_at' => now(),
-        ]);
+            if ($claimed === 0) {
+                $current = Reservation::whereKey($reservation->id)->value('status');
 
-        AuditLog::log('reservation.checkin', $reservation);
+                return back()->with('error', "Cannot check in reservation in '{$current}' status.");
+            }
 
-        return back()->with('success', "Guest {$reservation->guest->full_name} successfully checked into Room {$resRoom?->room?->room_number}.");
+            $reservation->refresh();
+            $resRoom = $reservation->reservationRooms()->first();
+            if ($resRoom && $resRoom->room) {
+                $resRoom->room->update(['operational_status' => 'available']);
+            }
+
+            AuditLog::log('reservation.checkin', $reservation);
+
+            return back()->with('success', "Guest {$reservation->guest->full_name} successfully checked into Room {$resRoom?->room?->room_number}.");
+        });
     }
 
     public function checkOut(Request $request, Reservation $reservation): RedirectResponse
     {
-        if ($reservation->status !== 'checked_in') {
-            return back()->with('error', "Only checked-in reservations can be checked out.");
-        }
-
-        // Settlement gate: outstanding balance (invoice balance includes
-        // tax and processed refunds) must be settled, or explicitly
-        // overridden with a reason for audit.
-        $invoice = $reservation->latestInvoice;
-        if ($invoice) {
-            $invoice->recalculateTotals();
-            $outstanding = (float) $invoice->balance_due;
-        } else {
-            $outstanding = (float) $reservation->balance_due;
-        }
+        $this->authorizeTargetBranch($request, $reservation, 'reservations.checkout');
 
         $override = $request->boolean('force_checkout');
         $overrideReason = trim((string) $request->input('checkout_override_reason', ''));
 
-        if ($outstanding > 0.005 && ! $override) {
-            return back()->with('error', 'Cannot check out with an outstanding balance of BDT '
-                . number_format($outstanding, 2) . '. Collect payment first, or use the settlement override with a reason.');
-        }
+        // Everything under lock, in the shared order (reservation,
+        // then invoice): status, settlement gate and the transition
+        // itself are one atomic unit, so a folio charge or refund
+        // cannot land between gate-read and commit, and double
+        // check-out cannot duplicate housekeeping/audit entries.
+        return DB::transaction(function () use ($reservation, $override, $overrideReason) {
+            $reservation = Reservation::whereKey($reservation->id)->lockForUpdate()->firstOrFail();
 
-        if ($outstanding > 0.005 && $override && $overrideReason === '') {
-            return back()->with('error', 'A reason is required to check out with an outstanding balance.');
-        }
+            if ($reservation->status !== 'checked_in') {
+                return back()->with('error', "Only checked-in reservations can be checked out.");
+            }
 
-        return DB::transaction(function () use ($reservation, $outstanding, $override, $overrideReason) {
-            $reservation->update([
-                'status' => 'checked_out',
-                'checked_out_at' => now(),
-            ]);
+            $invoiceId = Invoice::where('reservation_id', $reservation->id)->latest('id')->value('id');
+            $invoice = $invoiceId
+                ? Invoice::whereKey($invoiceId)->lockForUpdate()->first()
+                : null;
+
+            if ($invoice) {
+                $invoice->recalculateTotals();
+                $outstanding = (float) $invoice->balance_due;
+            } else {
+                $outstanding = (float) $reservation->balance_due;
+            }
+
+            if ($outstanding > 0.005 && ! $override) {
+                return back()->with('error', 'Cannot check out with an outstanding balance of BDT '
+                    . number_format($outstanding, 2) . '. Collect payment first, or use the settlement override with a reason.');
+            }
+
+            if ($outstanding > 0.005 && $override && $overrideReason === '') {
+                return back()->with('error', 'A reason is required to check out with an outstanding balance.');
+            }
+
+            $claimed = Reservation::whereKey($reservation->id)
+                ->where('status', 'checked_in')
+                ->update([
+                    'status' => 'checked_out',
+                    'checked_out_at' => now(),
+                ]);
+
+            if ($claimed === 0) {
+                return back()->with('error', "Only checked-in reservations can be checked out.");
+            }
+
+            $reservation->refresh();
 
             // Mark room as cleaning and spawn Housekeeping Task
             $resRoom = $reservation->reservationRooms()->first();
@@ -361,53 +403,80 @@ class ReservationController extends Controller
 
     public function cancel(Request $request, Reservation $reservation): RedirectResponse
     {
-        if (in_array($reservation->status, ['checked_out', 'cancelled'])) {
-            return back()->with('error', "Reservation is already {$reservation->status}.");
-        }
-
-        // A checked-in guest cannot simply be cancelled: that skipped
-        // invoice/refund handling and room cleanup. Route through
-        // check-out (settlement gate) instead.
-        if ($reservation->status === 'checked_in') {
-            return back()->with('error', 'Checked-in reservations cannot be cancelled. Complete check-out instead (settle the balance or use the settlement override), and process any refund through Billing.');
-        }
+        $this->authorizeTargetBranch($request, $reservation, 'reservations.cancel');
 
         $validated = $request->validate([
             'cancellation_reason' => ['required', 'string', 'max:500'],
         ]);
 
-        $reservation->update([
-            'status' => 'cancelled',
-            'cancellation_reason' => $validated['cancellation_reason'],
-            'cancelled_at' => now(),
-        ]);
+        return DB::transaction(function () use ($reservation, $validated) {
+            $reservation = Reservation::whereKey($reservation->id)->lockForUpdate()->firstOrFail();
 
-        AuditLog::log('reservation.cancelled', $reservation, null, ['reason' => $validated['cancellation_reason']]);
+            if (in_array($reservation->status, ['checked_out', 'cancelled'], true)) {
+                return back()->with('error', "Reservation is already {$reservation->status}.");
+            }
 
-        return back()->with('success', "Reservation {$reservation->reservation_number} has been cancelled.");
+            // A checked-in guest cannot simply be cancelled: that skipped
+            // invoice/refund handling and room cleanup. Route through
+            // check-out (settlement gate) instead. Read under the row
+            // lock + conditional update so a racing check-in cannot be
+            // overwritten into a cancelled checked-in stay.
+            if ($reservation->status === 'checked_in') {
+                return back()->with('error', 'Checked-in reservations cannot be cancelled. Complete check-out instead (settle the balance or use the settlement override), and process any refund through Billing.');
+            }
+
+            $claimed = Reservation::whereKey($reservation->id)
+                ->whereNotIn('status', ['checked_in', 'checked_out', 'cancelled'])
+                ->update([
+                    'status' => 'cancelled',
+                    'cancellation_reason' => $validated['cancellation_reason'],
+                    'cancelled_at' => now(),
+                ]);
+
+            if ($claimed === 0) {
+                return back()->with('error', 'Reservation can no longer be cancelled.');
+            }
+
+            $reservation->refresh();
+            AuditLog::log('reservation.cancelled', $reservation, null, ['reason' => $validated['cancellation_reason']]);
+
+            return back()->with('success', "Reservation {$reservation->reservation_number} has been cancelled.");
+        });
     }
 
     public function addFolioItem(Request $request, Reservation $reservation): RedirectResponse
     {
-        if (in_array($reservation->status, ['cancelled', 'checked_out', 'no_show'])) {
-            return back()->with('error', "Folio charges cannot be added to a {$reservation->status} reservation.");
-        }
-
-        $latestInvoice = $reservation->latestInvoice;
-        if ($latestInvoice && in_array($latestInvoice->status, ['paid', 'void'])) {
-            return back()->with('error', "Folio charges cannot be added: invoice {$latestInvoice->invoice_number} is {$latestInvoice->status}. A new invoice is required for additional charges.");
-        }
+        $this->authorizeTargetBranch($request, $reservation, 'reservations.update');
 
         $validated = $request->validate([
             'item_type' => ['required', 'in:restaurant,service,laundry,minibar,damage,other'],
             'description' => ['required', 'string', 'max:255'],
-            'quantity' => ['required', 'integer', 'min:1'],
-            'unit_price' => ['required', 'numeric', 'min:0'],
+            'quantity' => ['required', 'integer', 'min:1', 'max:10000'],
+            'unit_price' => ['required', 'numeric', 'min:0', 'max:100000000'],
         ]);
 
         $totalAmount = round($validated['quantity'] * $validated['unit_price'], 2);
 
-        DB::transaction(function () use ($validated, $totalAmount, $reservation, $request) {
+        // Lock order: reservation, then invoice. Status/invoice checks
+        // are re-read under the locks so a folio charge cannot race
+        // check-out past the settlement gate, and recalculateTotals
+        // cannot lost-update against a concurrent payment/refund.
+        $result = DB::transaction(function () use ($validated, $totalAmount, $reservation, $request) {
+            $reservation = Reservation::whereKey($reservation->id)->lockForUpdate()->firstOrFail();
+
+            if (in_array($reservation->status, ['cancelled', 'checked_out', 'no_show'], true)) {
+                return "Folio charges cannot be added to a {$reservation->status} reservation.";
+            }
+
+            $invoiceId = Invoice::where('reservation_id', $reservation->id)->latest('id')->value('id');
+            $invoice = $invoiceId
+                ? Invoice::whereKey($invoiceId)->lockForUpdate()->first()
+                : null;
+
+            if ($invoice && in_array($invoice->status, ['paid', 'void', 'draft'], true)) {
+                return "Folio charges cannot be added: invoice {$invoice->invoice_number} is {$invoice->status}. A new invoice is required for additional charges.";
+            }
+
             $folioItem = GuestFolioItem::create([
                 'reservation_id' => $reservation->id,
                 'branch_id' => $reservation->branch_id,
@@ -419,8 +488,7 @@ class ReservationController extends Controller
                 'added_by_user_id' => $request->user()->id,
             ]);
 
-            // Add to latest invoice
-            $invoice = $reservation->latestInvoice ?? Invoice::create([
+            $invoice ??= Invoice::create([
                 'branch_id' => $reservation->branch_id,
                 'reservation_id' => $reservation->id,
                 'invoice_number' => Invoice::generateInvoiceNumber($reservation->branch_id),
@@ -450,7 +518,13 @@ class ReservationController extends Controller
                 'description' => $validated['description'],
                 'amount' => $totalAmount,
             ]);
+
+            return null;
         });
+
+        if ($result !== null) {
+            return back()->with('error', $result);
+        }
 
         return back()->with('success', "Charge of BDT " . number_format($totalAmount, 2) . " posted to guest folio.");
     }

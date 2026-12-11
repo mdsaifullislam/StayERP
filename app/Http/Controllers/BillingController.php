@@ -95,7 +95,7 @@ class BillingController extends Controller
         $validated = $request->validate([
             'reservation_id' => ['required', 'exists:reservations,id'],
             'invoice_id' => ['nullable', 'exists:invoices,id'],
-            'amount' => ['required', 'numeric', 'min:1'],
+            'amount' => ['required', 'numeric', 'min:0.01'],
             'payment_method' => ['required', 'in:cash,card,bank_transfer,bkash,nagad,rocket,other'],
             'transaction_reference' => ['nullable', 'string', 'max:100'],
             'notes' => ['nullable', 'string', 'max:255'],
@@ -104,6 +104,13 @@ class BillingController extends Controller
         $reservation = Reservation::findOrFail($validated['reservation_id']);
         $user = $request->user();
 
+        // Authorize against the TARGET branch, not the session active
+        // branch the route middleware checked: a branch-A cashier must
+        // not collect on a branch-B reservation.
+        if (! $user->hasPermission('payments.collect', $reservation->branch_id)) {
+            abort(403, 'Unauthorized to collect payments for this branch.');
+        }
+
         // Check if user has an open cashier shift in this branch
         $activeShift = CashierShift::where('user_id', $user->id)
             ->where('branch_id', $reservation->branch_id)
@@ -111,9 +118,35 @@ class BillingController extends Controller
             ->first();
 
         return DB::transaction(function () use ($validated, $reservation, $user, $activeShift) {
-            $invoice = isset($validated['invoice_id'])
-                ? Invoice::whereKey($validated['invoice_id'])->lockForUpdate()->first()
-                : $reservation->latestInvoice;
+            // Lock order everywhere: reservation, then invoice. Locking
+            // the reservation also serializes the no-invoice fallback
+            // balance, and re-reading status under the lock closes the
+            // collect-on-cancelled/checked-out race.
+            $reservation = Reservation::whereKey($reservation->id)->lockForUpdate()->firstOrFail();
+
+            if (in_array($reservation->status, ['cancelled', 'checked_out', 'no_show'], true)) {
+                return back()->with('error', "Payments cannot be collected on a {$reservation->status} reservation.");
+            }
+
+            // Always lock the invoice row, whether explicitly supplied
+            // or resolved as the reservation's latest: the unlocked
+            // latestInvoice path let concurrent payments both pass
+            // the overpayment cap.
+            $invoiceId = $validated['invoice_id']
+                ?? Invoice::where('reservation_id', $reservation->id)->latest('id')->value('id');
+            $invoice = $invoiceId
+                ? Invoice::whereKey($invoiceId)->lockForUpdate()->first()
+                : null;
+
+            if ($invoice && (int) $invoice->reservation_id !== (int) $reservation->id) {
+                // Pairing reservation A with invoice B credited both
+                // guests and bypassed A's cap.
+                return back()->with('error', 'Invoice does not belong to this reservation.');
+            }
+
+            if ($invoice && in_array($invoice->status, ['void', 'draft'], true)) {
+                return back()->with('error', "Payments cannot be collected on a {$invoice->status} invoice.");
+            }
 
             // Overpayment cap: never collect more than the outstanding
             // balance (invoice balance includes tax; fall back to the
@@ -192,15 +225,30 @@ class BillingController extends Controller
     {
         $validated = $request->validate([
             'payment_id' => ['required', 'exists:payments,id'],
-            'amount' => ['required', 'numeric', 'min:1'],
+            'amount' => ['required', 'numeric', 'min:0.01'],
             'reason' => ['required', 'string', 'max:500'],
         ]);
 
-        return DB::transaction(function () use ($validated) {
+        $user = $request->user();
+
+        return DB::transaction(function () use ($validated, $user) {
             $payment = Payment::with('reservation')
                 ->whereKey($validated['payment_id'])
                 ->lockForUpdate()
                 ->firstOrFail();
+
+            // Target-branch authorization (route middleware only checked
+            // the session active branch).
+            if (! $user->hasPermission('payments.collect', $payment->branch_id)) {
+                abort(403, 'Unauthorized to request refunds for this branch.');
+            }
+
+            // Only money actually collected can be refunded; a direct
+            // POST previously refunded pending/failed/reversed payments
+            // and paid cash out against them.
+            if ($payment->status !== 'completed') {
+                return back()->with('error', "Only completed payments can be refunded; this payment is {$payment->status}.");
+            }
 
             // Cumulative cap: pending + approved + processed refunds for
             // this payment may never exceed the payment itself. Checking
@@ -240,7 +288,11 @@ class BillingController extends Controller
             abort(403, 'Unauthorized to approve refunds.');
         }
 
-        $action = $request->input('action', 'approve');
+        // No dangerous default: a missing/garbled action must not
+        // approve a cash refund.
+        $action = $request->validate([
+            'action' => ['required', 'in:approve,reject'],
+        ])['action'];
 
         if ($action === 'approve') {
             $result = DB::transaction(function () use ($refund, $user) {
@@ -269,7 +321,11 @@ class BillingController extends Controller
                     ->sum('amount');
 
                 if ($othersRefunded + (float) $refund->amount > (float) $refund->payment->amount + 0.005) {
-                    $refund->update(['status' => 'rejected']);
+                    $refund->update([
+                        'status' => 'rejected',
+                        'approved_by_user_id' => null,
+                        'approved_at' => null,
+                    ]);
                     AuditLog::log('refund.rejected_over_cap', $refund);
 
                     return 'over_cap';
@@ -297,8 +353,14 @@ class BillingController extends Controller
                     'processed_by_user_id' => $user->id,
                 ]);
 
-                if ($refund->payment->invoice) {
-                    $refund->payment->invoice->recalculateTotals();
+                if ($refund->payment->invoice_id) {
+                    // Lock the invoice row before recalculating so a
+                    // concurrent payment/folio recalculation cannot
+                    // overwrite paid_amount/balance_due with stale sums.
+                    $invoice = Invoice::whereKey($refund->payment->invoice_id)
+                        ->lockForUpdate()
+                        ->first();
+                    $invoice?->recalculateTotals();
                 }
 
                 AuditLog::log('refund.approved', $refund);
