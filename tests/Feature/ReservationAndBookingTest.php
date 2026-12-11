@@ -188,10 +188,10 @@ class ReservationAndBookingTest extends TestCase
             ]);
         }
 
-        // 3. Search by ID / Passport number
+        // 3. Search by exact ID / Passport number (ID numbers are encrypted
+        // at rest; partial-ID search is intentionally not supported)
         if ($guest->id_number) {
-            $idSub = substr($guest->id_number, 0, 5);
-            $responseId = $this->actingAs($reception)->getJson("/guests/search?q={$idSub}");
+            $responseId = $this->actingAs($reception)->getJson('/guests/search?q=' . urlencode($guest->id_number));
             $responseId->assertStatus(200);
             $responseId->assertJsonFragment([
                 'id' => $guest->id,

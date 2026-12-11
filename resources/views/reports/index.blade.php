@@ -40,11 +40,11 @@
 
         <!-- CSV Export Buttons -->
         <div class="flex items-center gap-2 self-end md:self-auto">
-            <a href="{{ route('reports.export', ['type' => 'revenue', 'branch_id' => $branchFilter]) }}" class="px-3 py-2 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-bold text-xs rounded-xl border border-emerald-200 flex items-center gap-1.5 transition-colors">
+            <a href="{{ route('reports.export', ['type' => 'revenue', 'branch_id' => $branchFilter, 'start_date' => $startDate, 'end_date' => $endDate]) }}" class="px-3 py-2 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-bold text-xs rounded-xl border border-emerald-200 flex items-center gap-1.5 transition-colors">
                 <i data-lucide="download" class="w-3.5 h-3.5"></i>
                 <span>Export Revenue CSV</span>
             </a>
-            <a href="{{ route('reports.export', ['type' => 'reservations', 'branch_id' => $branchFilter]) }}" class="px-3 py-2 bg-slate-50 hover:bg-slate-100 text-slate-800 font-bold text-xs rounded-xl border border-slate-200 flex items-center gap-1.5 transition-colors">
+            <a href="{{ route('reports.export', ['type' => 'reservations', 'branch_id' => $branchFilter, 'start_date' => $startDate, 'end_date' => $endDate]) }}" class="px-3 py-2 bg-slate-50 hover:bg-slate-100 text-slate-800 font-bold text-xs rounded-xl border border-slate-200 flex items-center gap-1.5 transition-colors">
                 <i data-lucide="download" class="w-3.5 h-3.5"></i>
                 <span>Export Bookings CSV</span>
             </a>
