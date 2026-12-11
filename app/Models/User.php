@@ -147,6 +147,29 @@ class User extends Authenticatable
         return $firstBranch ? $firstBranch->branch : Branch::first();
     }
 
+    /**
+     * Role held in a specific branch (issue #4): dashboard dispatch must
+     * not use the primary-branch role when another branch is active.
+     * A null-branch assignment counts as organisation-wide. Returns null
+     * when the user has no assignment for the branch (default-deny).
+     */
+    public function getRoleForBranch(?int $branchId): ?Role
+    {
+        if ($branchId === null) {
+            return $this->getPrimaryRole();
+        }
+
+        $assignment = $this->branchAssignments()
+            ->where(function ($q) use ($branchId) {
+                $q->where('branch_id', $branchId)->orWhereNull('branch_id');
+            })
+            ->orderByRaw('branch_id IS NULL') // branch-specific before org-wide
+            ->with('role')
+            ->first();
+
+        return $assignment?->role;
+    }
+
     public function getPrimaryRole(): ?Role
     {
         $primary = $this->branchAssignments()

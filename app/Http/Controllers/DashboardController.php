@@ -24,12 +24,16 @@ class DashboardController extends Controller
     public function index(Request $request): View
     {
         $user = $request->user();
-        $primaryRole = $user->getPrimaryRole();
-        $slug = $primaryRole ? $primaryRole->slug : 'receptionist';
 
         if ($user->isSuperAdmin()) {
             return $this->superAdminDashboard($request);
         }
+
+        // Resolve the role for the ACTIVE branch, not the primary branch,
+        // and default-deny unmapped/no-role users instead of silently
+        // showing them the receptionist dashboard (issue #4).
+        $activeBranchId = $request->attributes->get('active_branch_id');
+        $slug = $user->getRoleForBranch($activeBranchId)?->slug;
 
         return match ($slug) {
             'super-admin' => $this->superAdminDashboard($request),
@@ -40,7 +44,7 @@ class DashboardController extends Controller
             'housekeeping' => $this->housekeepingDashboard($request),
             'maintenance' => $this->maintenanceDashboard($request),
             'auditor' => $this->auditorDashboard($request),
-            default => $this->receptionistDashboard($request),
+            default => abort(403, 'No dashboard is assigned to your role in the active branch.'),
         };
     }
 

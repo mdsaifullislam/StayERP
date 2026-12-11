@@ -25,6 +25,17 @@ class ReservationRoom extends Model
         'total_amount' => 'decimal:2',
     ];
 
+    protected static function booted(): void
+    {
+        static::created(fn (ReservationRoom $assignment) => $assignment->reservation?->syncRoomNights());
+        static::updated(function (ReservationRoom $assignment) {
+            if ($assignment->wasChanged('room_id')) {
+                $assignment->reservation?->syncRoomNights();
+            }
+        });
+        static::deleted(fn (ReservationRoom $assignment) => $assignment->reservation?->syncRoomNights());
+    }
+
     public function reservation(): BelongsTo
     {
         return $this->belongsTo(Reservation::class);

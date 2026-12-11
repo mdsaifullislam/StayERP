@@ -8,6 +8,8 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\HasOne;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 
 class Reservation extends Model
 {
@@ -40,6 +42,80 @@ class Reservation extends Model
         'adults' => 'integer',
         'children' => 'integer',
     ];
+
+    /**
+     * Statuses that hold the room. 'pending' blocks: a pending reservation
+     * can check in, so letting a confirmed booking take its nights first
+     * was a double-booking path (issue #7). Cancelled / no_show /
+     * checked_out release the room.
+     */
+    public const BLOCKING_STATUSES = ['pending', 'confirmed', 'checked_in'];
+
+    protected static function booted(): void
+    {
+        // Keep room_nights in step for EVERY writer (controllers, seeder,
+        // tinker), not only ReservationController::store.
+        static::updated(function (Reservation $reservation) {
+            if ($reservation->wasChanged(['status', 'check_in_date', 'check_out_date'])) {
+                $reservation->syncRoomNights();
+            }
+        });
+        static::deleted(fn (Reservation $reservation) => $reservation->releaseRoomNights());
+    }
+
+    public function roomNights(): HasMany
+    {
+        return $this->hasMany(RoomNight::class);
+    }
+
+    /**
+     * Rebuild this reservation's room_nights rows. Throws QueryException
+     * on unique(room_id, stay_date) violation if another blocking
+     * reservation already holds a night; wrapped in a transaction so a
+     * failed rebuild never leaves the reservation half-synced.
+     */
+    public function syncRoomNights(): void
+    {
+        if (!Schema::hasTable('room_nights')) {
+            return; // code deployed before migration ran; availability query still guards
+        }
+
+        DB::transaction(function () {
+            $this->releaseRoomNights();
+
+            if (!in_array($this->status, self::BLOCKING_STATUSES, true)) {
+                return;
+            }
+
+            $checkIn = Carbon::parse($this->check_in_date)->startOfDay();
+            $checkOut = Carbon::parse($this->check_out_date)->startOfDay();
+            $now = now();
+            $rows = [];
+            foreach ($this->reservationRooms()->whereNotNull('room_id')->get() as $assignment) {
+                // Nights are [check_in, check_out): same-day turnover stays legal.
+                for ($date = $checkIn->copy(); $date->lt($checkOut); $date->addDay()) {
+                    $rows[] = [
+                        'room_id' => $assignment->room_id,
+                        'reservation_id' => $this->id,
+                        'reservation_room_id' => $assignment->id,
+                        'stay_date' => $date->toDateString(),
+                        'created_at' => $now,
+                        'updated_at' => $now,
+                    ];
+                }
+            }
+            if ($rows) {
+                DB::table('room_nights')->insert($rows);
+            }
+        });
+    }
+
+    public function releaseRoomNights(): void
+    {
+        if (Schema::hasTable('room_nights')) {
+            RoomNight::where('reservation_id', $this->id)->delete();
+        }
+    }
 
     public function branch(): BelongsTo
     {

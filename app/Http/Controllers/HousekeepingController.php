@@ -9,6 +9,7 @@ use App\Models\Room;
 use App\Models\User;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\View\View;
 
 class HousekeepingController extends Controller
@@ -63,8 +64,9 @@ class HousekeepingController extends Controller
             'scheduled_for' => now()->toDateString(),
         ]));
 
-        // Set room status to cleaning/dirty
-        $task->room->update(['operational_status' => 'cleaning']);
+        // Derive: a dirty task makes the room 'cleaning' unless a
+        // maintenance block / manual out_of_order takes precedence.
+        $task->room->refreshOperationalStatus();
 
         AuditLog::log('housekeeping.task_created', $task);
 
@@ -91,17 +93,23 @@ class HousekeepingController extends Controller
             $updateData['completed_at'] = now();
             $updateData['inspected_by_user_id'] = $request->user()->id;
             $updateData['inspected_at'] = now();
-
-            // Set room back to available
-            $task->room->update([
-                'operational_status' => 'available',
-                'operational_notes' => 'Inspected and certified clean by ' . $request->user()->name . ' on ' . now()->toFormattedDateString(),
-            ]);
-        } elseif ($validated['status'] === 'cleaning') {
-            $task->room->update(['operational_status' => 'cleaning']);
         }
 
-        $task->update($updateData);
+        DB::transaction(function () use ($task, $updateData, $request, $validated) {
+            $room = Room::where('id', $task->room_id)->lockForUpdate()->first();
+            $task->update($updateData);
+            if ($room) {
+                // Derive from remaining blockers/tasks instead of blindly
+                // setting 'available' (issue #7): another dirty task keeps
+                // it 'cleaning', a maintenance block keeps it blocked.
+                $room->refreshOperationalStatus();
+                if ($validated['status'] === 'clean' && $room->operational_status === 'available') {
+                    $room->update([
+                        'operational_notes' => 'Inspected and certified clean by ' . $request->user()->name . ' on ' . now()->toFormattedDateString(),
+                    ]);
+                }
+            }
+        });
 
         AuditLog::log('housekeeping.status_updated', $task, null, ['status' => $task->status]);
 

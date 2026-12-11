@@ -11,6 +11,8 @@ use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Str;
 use Illuminate\View\View;
 
 class StaffController extends Controller
@@ -90,7 +92,27 @@ class StaffController extends Controller
             abort(403, 'Unauthorized to alter Super Admin status.');
         }
 
-        $user->update(['is_active' => !$user->is_active]);
+        DB::transaction(function () use ($user) {
+            $deactivating = $user->is_active;
+            $user->update(['is_active' => !$user->is_active]);
+
+            if ($deactivating) {
+                // Revoke live access, not just future logins (issue #4):
+                // rotate the remember-me token and delete database
+                // sessions / API tokens. EnsureUserIsActive middleware
+                // is the per-request backstop for other session drivers.
+                $user->forceFill(['remember_token' => Str::random(60)])->save();
+                if (Schema::hasTable('sessions')) {
+                    DB::table('sessions')->where('user_id', $user->id)->delete();
+                }
+                if (Schema::hasTable('personal_access_tokens')) {
+                    DB::table('personal_access_tokens')
+                        ->where('tokenable_type', User::class)
+                        ->where('tokenable_id', $user->id)
+                        ->delete();
+                }
+            }
+        });
 
         AuditLog::log('staff.status_toggled', $user, null, ['is_active' => $user->is_active]);
 
