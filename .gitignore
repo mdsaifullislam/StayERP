@@ -22,3 +22,10 @@
 Homestead.json
 Homestead.yaml
 Thumbs.db
+
+# Database dumps / backups — never commit (may contain credentials + guest PII)
+*.sql
+*.sql.gz
+*.dump
+/database/*.sql
+/storage/logs/*.log

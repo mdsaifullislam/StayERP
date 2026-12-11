@@ -30,11 +30,39 @@ use App\Models\Vendor;
 use Carbon\Carbon;
 use Illuminate\Database\Seeder;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Str;
 
 class DatabaseSeeder extends Seeder
 {
     public function run(): void
     {
+        // This seeder creates demonstration accounts (including a Super
+        // Admin) and sample operational data. It must never run against a
+        // production deployment: require DEMO_MODE=true there. Local and
+        // testing environments are allowed so development and the test
+        // suite keep working.
+        $demoMode = (bool) config('app.demo_mode') || app()->environment(['local', 'testing']);
+
+        if (! $demoMode) {
+            $this->command?->warn('Demo seeding skipped: set DEMO_MODE=true to seed demonstration accounts/data (never in production).');
+
+            return;
+        }
+
+        $demoPassword = config('app.demo_password');
+
+        if (! $demoPassword) {
+            if (app()->environment('production')) {
+                // Demo mode deliberately enabled in production but no
+                // password configured: generate one instead of falling
+                // back to a publicly known default.
+                $demoPassword = Str::password(16);
+                $this->command?->warn("DEMO_PASSWORD not set; generated demo account password: {$demoPassword}");
+            } else {
+                $demoPassword = 'password';
+            }
+        }
+
         // 1. Create Organization
         $org = Organization::create([
             'name' => 'StayingHotel Hospitality Group',
@@ -340,7 +368,7 @@ class DatabaseSeeder extends Seeder
                 'email' => $u['email'],
                 'phone' => $u['phone'],
                 'designation' => $u['designation'],
-                'password' => Hash::make('password'),
+                'password' => Hash::make($demoPassword),
                 'is_active' => true,
             ]);
             $users[$u['email']] = $user;

@@ -43,6 +43,22 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Demo Mode
+    |--------------------------------------------------------------------------
+    |
+    | When enabled, the database seeder creates demonstration accounts/data
+    | and the login page shows one-click demo logins. This must never be
+    | enabled on a production deployment with real guest data. Seeded demo
+    | accounts use DEMO_PASSWORD when set.
+    |
+    */
+
+    'demo_mode' => (bool) env('DEMO_MODE', false),
+
+    'demo_password' => env('DEMO_PASSWORD'),
+
+    /*
+    |--------------------------------------------------------------------------
     | Application URL
     |--------------------------------------------------------------------------
     |
