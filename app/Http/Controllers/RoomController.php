@@ -9,6 +9,7 @@ use App\Models\RoomAmenity;
 use App\Models\RoomType;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\View\View;
 
 class RoomController extends Controller
@@ -51,7 +52,35 @@ class RoomController extends Controller
         ]);
 
         $oldStatus = $room->operational_status;
-        $room->update($validated);
+
+        $result = DB::transaction(function () use ($validated, $room) {
+            $locked = Room::where('id', $room->id)->lockForUpdate()->firstOrFail();
+
+            // Taking a room out of service must not silently collide with
+            // a current/upcoming stay (issue #7).
+            if (in_array($validated['operational_status'], ['maintenance', 'out_of_order'], true)
+                && ($conflict = $locked->conflictingStayFromToday())) {
+                return back()->with('error',
+                    "Room {$locked->room_number} has reservation {$conflict->reservation_number} until {$conflict->check_out_date->toDateString()}; move/cancel it before taking the room out of service.");
+            }
+
+            // Cannot mark available over an open blocking maintenance request.
+            if ($validated['operational_status'] === 'available'
+                && $locked->maintenanceRequests()->where('blocks_room', true)
+                    ->whereIn('status', ['open', 'assigned', 'in_progress'])->exists()) {
+                return back()->with('error',
+                    "Room {$locked->room_number} has an open blocking maintenance request; resolve it first.");
+            }
+
+            $locked->update($validated);
+            $room->refresh();
+
+            return null;
+        });
+
+        if ($result instanceof RedirectResponse) {
+            return $result;
+        }
 
         AuditLog::log('room.status_updated', $room, ['status' => $oldStatus], ['status' => $room->operational_status]);
 
@@ -71,7 +100,7 @@ class RoomController extends Controller
         $rooms = Room::when($activeBranchId, fn($q) => $q->where('branch_id', $activeBranchId))
             ->where('is_active', true)
             ->with(['roomType', 'reservationRooms.reservation' => function ($q) use ($dates) {
-                $q->whereIn('status', ['confirmed', 'checked_in'])
+                $q->whereIn('status', \App\Models\Reservation::BLOCKING_STATUSES)
                   ->where('check_in_date', '<', end($dates)->copy()->addDay()->toDateString())
                   ->where('check_out_date', '>', $dates[0]->toDateString());
             }])

@@ -9,6 +9,7 @@ use App\Models\Room;
 use App\Models\User;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\View\View;
 
 class MaintenanceController extends Controller
@@ -56,25 +57,61 @@ class MaintenanceController extends Controller
             'description' => ['required', 'string', 'max:1000'],
             'priority' => ['required', 'in:low,medium,high,critical'],
             'blocks_room' => ['nullable', 'boolean'],
+            'blocked_from_date' => ['nullable', 'date'],
+            'blocked_until_date' => ['nullable', 'date', 'after_or_equal:blocked_from_date'],
             'estimated_cost' => ['nullable', 'numeric', 'min:0'],
         ]);
 
         $blocksRoom = $request->boolean('blocks_room');
 
-        $mReq = MaintenanceRequest::create(array_merge($validated, [
-            'branch_id' => $activeBranchId,
-            'reported_by_user_id' => $request->user()->id,
-            'status' => 'open',
-            'blocks_room' => $blocksRoom,
-            'estimated_cost' => $validated['estimated_cost'] ?? 0.00,
-        ]));
+        // Lock the room and refuse a block that collides with a current /
+        // upcoming stay (issue #7) instead of silently overwriting it.
+        $result = DB::transaction(function () use ($validated, $blocksRoom, $activeBranchId, $request) {
+            $room = !empty($validated['room_id'])
+                ? Room::where('id', $validated['room_id'])->lockForUpdate()->first()
+                : null;
 
-        if ($blocksRoom && $mReq->room) {
-            $mReq->room->update([
-                'operational_status' => 'maintenance',
-                'maintenance_reason' => $mReq->title,
-            ]);
+            if ($blocksRoom && $room && ($conflict = $room->conflictingStayFromToday())) {
+                // Dated block entirely after the stay ends is fine.
+                $blockFrom = $validated['blocked_from_date'] ?? null;
+                $blockUntil = $validated['blocked_until_date'] ?? null;
+                $overlapsStay = (!$blockFrom || $blockFrom < $conflict->check_out_date->toDateString())
+                    && (!$blockUntil || $blockUntil >= $conflict->check_in_date->toDateString());
+                if ($overlapsStay) {
+                    return back()->withInput()->with('error',
+                        "Room {$room->room_number} has reservation {$conflict->reservation_number} until {$conflict->check_out_date->toDateString()}; move/cancel it or date the block after checkout.");
+                }
+            }
+
+            $mReq = MaintenanceRequest::create(array_merge($validated, [
+                'branch_id' => $activeBranchId,
+                'reported_by_user_id' => $request->user()->id,
+                'status' => 'open',
+                'blocks_room' => $blocksRoom,
+                'estimated_cost' => $validated['estimated_cost'] ?? 0.00,
+            ]));
+
+            if ($blocksRoom && $room) {
+                // Only flip today's status if the block covers today;
+                // a future dated block is enforced by isAvailableForDates.
+                $today = now()->toDateString();
+                $coversToday = (!$mReq->blocked_from_date || $mReq->blocked_from_date->toDateString() <= $today)
+                    && (!$mReq->blocked_until_date || $mReq->blocked_until_date->toDateString() >= $today);
+                if ($coversToday) {
+                    $room->update([
+                        'operational_status' => 'maintenance',
+                        'maintenance_reason' => $mReq->title,
+                    ]);
+                }
+            }
+
+            return $mReq;
+        });
+
+        if ($result instanceof RedirectResponse) {
+            return $result;
         }
+        $mReq = $result;
 
         AuditLog::log('maintenance.created', $mReq);
 
@@ -97,24 +134,43 @@ class MaintenanceController extends Controller
             $updateData['actual_cost'] = $validated['actual_cost'];
         }
 
-        if (in_array($validated['status'], ['resolved', 'closed'])) {
-            $updateData['resolved_at'] = now();
+        $result = DB::transaction(function () use ($validated, $updateData, $maintenance) {
+            $room = $maintenance->room_id
+                ? Room::where('id', $maintenance->room_id)->lockForUpdate()->first()
+                : null;
 
-            // Unblock room if it was blocked
-            if ($maintenance->blocks_room && $maintenance->room) {
-                $maintenance->room->update([
-                    'operational_status' => 'available',
-                    'maintenance_reason' => null,
-                ]);
+            $reopeningBlock = $maintenance->blocks_room && $room
+                && !in_array($validated['status'], ['resolved', 'closed']);
+            $conflict = $reopeningBlock ? $room->conflictingStayFromToday() : null;
+            $blockOverlapsStay = $conflict
+                && (!$maintenance->blocked_from_date || $maintenance->blocked_from_date->toDateString() < $conflict->check_out_date->toDateString())
+                && (!$maintenance->blocked_until_date || $maintenance->blocked_until_date->toDateString() >= $conflict->check_in_date->toDateString());
+            if ($blockOverlapsStay) {
+                return back()->with('error',
+                    "Room {$room->room_number} has reservation {$conflict->reservation_number} until {$conflict->check_out_date->toDateString()}; cannot block it for maintenance.");
             }
-        } elseif ($maintenance->blocks_room && $maintenance->room) {
-            $maintenance->room->update([
-                'operational_status' => 'maintenance',
-                'maintenance_reason' => $maintenance->title,
-            ]);
-        }
 
-        $maintenance->update($updateData);
+            if (in_array($validated['status'], ['resolved', 'closed'])) {
+                $updateData['resolved_at'] = now();
+            }
+
+            $maintenance->update($updateData);
+
+            if ($room) {
+                // Derive from remaining blockers/tasks; never blindly
+                // overwrite to 'available' (issue #7).
+                $room->refreshOperationalStatus();
+                if ($reopeningBlock && $room->operational_status !== 'out_of_order') {
+                    $room->update(['maintenance_reason' => $maintenance->title]);
+                }
+            }
+
+            return null;
+        });
+
+        if ($result instanceof RedirectResponse) {
+            return $result;
+        }
 
         AuditLog::log('maintenance.status_updated', $maintenance, null, ['status' => $maintenance->status]);
 

@@ -20,6 +20,8 @@ class MaintenanceRequest extends Model
         'priority',
         'status',
         'blocks_room',
+        'blocked_from_date',
+        'blocked_until_date',
         'estimated_cost',
         'actual_cost',
         'resolved_at',
@@ -28,6 +30,8 @@ class MaintenanceRequest extends Model
 
     protected $casts = [
         'blocks_room' => 'boolean',
+        'blocked_from_date' => 'date',
+        'blocked_until_date' => 'date',
         'estimated_cost' => 'decimal:2',
         'actual_cost' => 'decimal:2',
         'resolved_at' => 'datetime',

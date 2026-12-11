@@ -17,6 +17,7 @@ use App\Models\Room;
 use App\Models\RoomType;
 use Carbon\Carbon;
 use Carbon\CarbonPeriod;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -96,8 +97,11 @@ class ReservationController extends Controller
 
         $room = Room::with('roomType')->findOrFail($validated['room_id']);
 
-        // Concurrency Lock & Double Booking Prevention
-        return DB::transaction(function () use ($validated, $branch, $room, $request) {
+        // Concurrency Lock & Double Booking Prevention. The room-row lock
+        // serialises this path; unique(room_id, stay_date) on room_nights
+        // is the backstop against writers that skip the lock (issue #7).
+        try {
+            return DB::transaction(function () use ($validated, $branch, $room, $request) {
             // Check availability with row lock
             $roomLocked = Room::where('id', $room->id)->lockForUpdate()->first();
             if (!$roomLocked->isAvailableForDates($validated['check_in_date'], $validated['check_out_date'])) {
@@ -246,7 +250,14 @@ class ReservationController extends Controller
 
             return redirect()->route('reservations.show', $reservation)
                 ->with('success', "Reservation {$reservation->reservation_number} confirmed successfully for Room {$room->room_number}.");
-        });
+            });
+        } catch (QueryException $e) {
+            if (str_contains($e->getMessage(), 'room_nights')) {
+                return back()->withInput()
+                    ->with('error', "Room {$room->room_number} is already booked for one or more of the selected nights.");
+            }
+            throw $e;
+        }
     }
 
     public function show(Reservation $reservation): View
@@ -267,24 +278,52 @@ class ReservationController extends Controller
 
     public function checkIn(Reservation $reservation): RedirectResponse
     {
-        if (!in_array($reservation->status, ['confirmed', 'pending'])) {
-            return back()->with('error', "Cannot check in reservation in '{$reservation->status}' status.");
-        }
+        return DB::transaction(function () use ($reservation) {
+            $reservation = Reservation::where('id', $reservation->id)->lockForUpdate()->firstOrFail();
 
-        $resRoom = $reservation->reservationRooms()->first();
-        if ($resRoom && $resRoom->room) {
-            // Update room status
-            $resRoom->room->update(['operational_status' => 'available']);
-        }
+            if (!in_array($reservation->status, ['confirmed', 'pending'])) {
+                return back()->with('error', "Cannot check in reservation in '{$reservation->status}' status.");
+            }
 
-        $reservation->update([
-            'status' => 'checked_in',
-            'checked_in_at' => now(),
-        ]);
+            $resRoom = $reservation->reservationRooms()->first();
+            $room = $resRoom?->room_id
+                ? Room::where('id', $resRoom->room_id)->lockForUpdate()->first()
+                : null;
 
-        AuditLog::log('reservation.checkin', $reservation);
+            // Re-check overlap/blockers under the room lock (issue #7): a
+            // pending reservation created before room_nights existed, or
+            // a maintenance block added since booking, must not check in
+            // over another stay. Excludes itself.
+            if ($room && !$room->isAvailableForDates(
+                $reservation->check_in_date->toDateString(),
+                $reservation->check_out_date->toDateString(),
+                $reservation->id
+            )) {
+                return back()->with('error', "Room {$room->room_number} is blocked or already occupied for these dates; resolve the conflict before check-in.");
+            }
 
-        return back()->with('success', "Guest {$reservation->guest->full_name} successfully checked into Room {$resRoom?->room?->room_number}.");
+            try {
+                // Status observer syncs room_nights; unique violation here
+                // means another blocking reservation holds a night.
+                $reservation->update([
+                    'status' => 'checked_in',
+                    'checked_in_at' => now(),
+                ]);
+            } catch (QueryException $e) {
+                if (str_contains($e->getMessage(), 'room_nights')) {
+                    // Throw, don't return: returning would commit the
+                    // checked_in status without its room_nights rows.
+                    throw \Illuminate\Validation\ValidationException::withMessages([
+                        'reservation' => 'Another reservation already holds this room for one or more nights.',
+                    ]);
+                }
+                throw $e;
+            }
+
+            AuditLog::log('reservation.checkin', $reservation);
+
+            return back()->with('success', "Guest {$reservation->guest->full_name} successfully checked into Room {$room?->room_number}.");
+        });
     }
 
     public function checkOut(Reservation $reservation): RedirectResponse
@@ -332,11 +371,16 @@ class ReservationController extends Controller
             'cancellation_reason' => ['required', 'string', 'max:500'],
         ]);
 
-        $reservation->update([
-            'status' => 'cancelled',
-            'cancellation_reason' => $validated['cancellation_reason'],
-            'cancelled_at' => now(),
-        ]);
+        // Observer releases room_nights on the status change, freeing the
+        // nights for rebooking in the same transaction.
+        DB::transaction(function () use ($reservation, $validated) {
+            $locked = Reservation::where('id', $reservation->id)->lockForUpdate()->firstOrFail();
+            $locked->update([
+                'status' => 'cancelled',
+                'cancellation_reason' => $validated['cancellation_reason'],
+                'cancelled_at' => now(),
+            ]);
+        });
 
         AuditLog::log('reservation.cancelled', $reservation, null, ['reason' => $validated['cancellation_reason']]);
 
