@@ -151,7 +151,7 @@ Route::middleware('auth')->group(function () {
     // Reports & Analytics
     Route::prefix('reports')->name('reports.')->middleware('permission:finance.reports')->group(function () {
         Route::get('/', [ReportController::class, 'index'])->name('index');
-        Route::get('/export', [ReportController::class, 'exportCsv'])->name('export');
+        Route::get('/export', [ReportController::class, 'exportCsv'])->name('export')->middleware('permission:reports.export');
     });
 
     // Audit Logs

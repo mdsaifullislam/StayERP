@@ -22,11 +22,10 @@ class GuestController extends Controller
 
         if ($search) {
             $query->where(function ($q) use ($search) {
-                $q->where('first_name', 'like', "%{$search}%")
-                  ->orWhere('last_name', 'like', "%{$search}%")
-                  ->orWhere('phone', 'like', "%{$search}%")
-                  ->orWhere('email', 'like', "%{$search}%")
-                  ->orWhere('id_number', 'like', "%{$search}%");
+                self::whereLikeAny($q, ['first_name', 'last_name', 'phone', 'email'], $search);
+                // Exact ID match via the blind index; identity numbers are
+                // encrypted at rest and are not substring-searchable.
+                $q->orWhere('id_number_hash', Guest::hashIdNumber($search));
             });
         }
 
@@ -45,11 +44,8 @@ class GuestController extends Controller
         $activeBranch = $request->attributes->get('active_branch') ?? Branch::first();
         $guests = Guest::where('organization_id', $activeBranch->organization_id)
             ->where(function ($query) use ($q) {
-                $query->where('phone', 'like', "%{$q}%")
-                      ->orWhere('email', 'like', "%{$q}%")
-                      ->orWhere('first_name', 'like', "%{$q}%")
-                      ->orWhere('last_name', 'like', "%{$q}%")
-                      ->orWhere('id_number', 'like', "%{$q}%");
+                self::whereLikeAny($query, ['phone', 'email', 'first_name', 'last_name'], $q);
+                $query->orWhere('id_number_hash', Guest::hashIdNumber($q));
             })
             ->limit(10)
             ->get([
@@ -99,5 +95,22 @@ class GuestController extends Controller
         AuditLog::log('guest.registered', $guest);
 
         return back()->with('success', "Guest {$guest->full_name} registered successfully.");
+    }
+
+    /**
+     * Substring search with LIKE wildcards in the term escaped, so a search
+     * for "%" or "_" cannot enumerate every guest. '!' is the escape
+     * character because it behaves the same in MySQL and SQLite, unlike
+     * the backslash.
+     */
+    private static function whereLikeAny($query, array $columns, string $term): void
+    {
+        $escaped = str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $term);
+        $like = "%{$escaped}%";
+
+        foreach ($columns as $i => $column) {
+            $method = $i === 0 ? 'whereRaw' : 'orWhereRaw';
+            $query->{$method}("{$column} like ? escape '!'", [$like]);
+        }
     }
 }

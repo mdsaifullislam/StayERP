@@ -33,6 +33,7 @@ class AuthController extends Controller
             $user = Auth::user();
 
             if (!$user->is_active) {
+                AuditLog::log('user.login_deactivated', $user);
                 Auth::logout();
                 throw ValidationException::withMessages([
                     'email' => 'This account has been deactivated. Please contact your StayingHotel ERP administrator.',
@@ -52,6 +53,17 @@ class AuthController extends Controller
             AuditLog::log('user.login', $user);
 
             return redirect()->intended(route('dashboard'));
+        }
+
+        // Record the failure without storing the attempted email in plain
+        // text: a keyed hash still lets repeated attempts against one
+        // account be correlated during an investigation.
+        try {
+            AuditLog::log('user.login_failed', null, null, [
+                'email_hash' => hash_hmac('sha256', strtolower(trim($credentials['email'])), (string) config('app.key')),
+            ]);
+        } catch (\Throwable) {
+            // Auditing must never change the login response.
         }
 
         throw ValidationException::withMessages([
